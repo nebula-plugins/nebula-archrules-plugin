@@ -4,8 +4,6 @@ import com.netflix.nebula.archrules.gradle.ArchRuleAttribute.ARCH_RULES
 import com.tngtech.archunit.lang.Priority
 import org.gradle.api.Plugin
 import org.gradle.api.Project
-import org.gradle.api.artifacts.component.ComponentIdentifier
-import org.gradle.api.artifacts.component.ProjectComponentIdentifier
 import org.gradle.api.artifacts.type.ArtifactTypeDefinition
 import org.gradle.api.attributes.Category
 import org.gradle.api.attributes.LibraryElements
@@ -194,29 +192,7 @@ class ArchrulesRunnerPlugin @Inject constructor(val objects: ObjectFactory) : Pl
         tasks.register("checkArchRules" + sourceSet.name.capitalized(), CheckRulesTask::class.java) {
             it.apply {
                 description = "Checks ArchRules on ${sourceSet.name}"
-                val runtimeConfiguration = sourceSetArchRulesRuntime.get()
-                val projectBuildPath = project.gradle.buildPath
-                val projectPath = project.path
-                fun isCurrentProject(componentId: ComponentIdentifier): Boolean =
-                    componentId is ProjectComponentIdentifier &&
-                        componentId.build.buildPath == projectBuildPath &&
-                        componentId.projectPath == projectPath
-
-                val currentProjectArtifacts = runtimeConfiguration.incoming.artifactView {
-                    it.componentFilter { componentId -> isCurrentProject(componentId) }
-                }.artifacts
-                rulesClasspath.setFrom(runtimeConfiguration)
-                val currentProjectProducers = project.providers.provider {
-                    val selectedArtifacts = currentProjectArtifacts.artifacts
-                    if (selectedArtifacts.isEmpty()) {
-                        emptySet()
-                    } else {
-                        // Resolve this filtered view lazily before reading its producer tasks; Gradle
-                        // otherwise omits the task edge for a transitive self-project artifact.
-                        currentProjectArtifacts.artifactFiles.buildDependencies.getDependencies(null)
-                    }
-                }
-                dependsOn(currentProjectProducers)
+                rulesClasspath.setFrom(sourceSetArchRulesRuntime)
                 priorityOverridesByName.set(
                     ext.ruleOverrides.map {
                         it.mapValues { it.value.priority }
