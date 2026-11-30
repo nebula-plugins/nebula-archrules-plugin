@@ -16,10 +16,12 @@ import nebula.test.dsl.withGradle
 import org.assertj.core.api.Assertions.assertThat
 import org.gradle.testkit.runner.BuildResult
 import org.gradle.testkit.runner.TaskOutcome
+import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
 import java.io.File
+import java.util.jar.JarFile
 import java.util.jar.JarOutputStream
 
 /** Verifies explicit archive-provider wiring for classpaths with transitive self-dependencies. */
@@ -36,6 +38,7 @@ internal class ArchrulesTaskDependenciesTest {
 
         assertThat(first.task(":consumer:jar")?.outcome).isEqualTo(TaskOutcome.SUCCESS)
         assertChecked(first, "main")
+        assertArchiveResource(first)
         val expectedResults = results("main")
 
         // Delete the analysis output so cache reuse must execute the check, not just skip it.
@@ -45,6 +48,7 @@ internal class ArchrulesTaskDependenciesTest {
         assertThat(reused.output).contains("Reusing configuration cache")
         assertThat(reused.task(":consumer:jar")?.outcome).isEqualTo(TaskOutcome.UP_TO_DATE)
         assertChecked(reused, "main")
+        assertArchiveResource(reused)
         assertThat(results("main")).isEqualTo(expectedResults)
     }
 
@@ -80,6 +84,9 @@ internal class ArchrulesTaskDependenciesTest {
         assertThat(result.task(":consumer:replacementJar")?.outcome).isEqualTo(TaskOutcome.SUCCESS)
         assertThat(result.task(":consumer:jar")).isNull()
         assertChecked(result, "main")
+        assertArchiveResource(result, "consumer-1.0-replacement.jar")
+        assertThat(classpathEntries(result))
+            .doesNotContain(projectDir.resolve("consumer/build/libs/consumer-1.0.jar").canonicalPath)
     }
 
     @ParameterizedTest
@@ -91,6 +98,11 @@ internal class ArchrulesTaskDependenciesTest {
 
         assertThat(first.task(":consumer:jar")).isNull()
         assertChecked(first, "main")
+        assertThat(classpathEntries(first)).isNotEmpty().doesNotContain(
+            projectDir.resolve("consumer/build/libs/consumer-1.0.jar").canonicalPath,
+            projectDir.resolve("consumer/build/classes/java/main").canonicalPath,
+            projectDir.resolve("consumer/build/resources/main").canonicalPath
+        )
         val expectedResults = results("main")
 
         assertThat(report("main").delete()).isTrue()
@@ -150,6 +162,24 @@ internal class ArchrulesTaskDependenciesTest {
         assertThat(result.output).contains("bridge:{strictly 1.0}", "by consistent resolution")
     }
 
+    @Test
+    fun `realizing a check does not resolve its rules configuration`() {
+        val fixture = fixture()
+        projectDir.resolve("consumer/build.gradle.kts").appendText("""
+
+            configurations.matching { it.name.endsWith("ArchRulesRuntime") }.all {
+                incoming.beforeResolve { error("Rules must not resolve when realizing a check") }
+            }
+            tasks.named("checkArchRulesMain").get()
+        """.trimIndent())
+
+        val result = fixture.runOn("9.7.1", "help")
+
+        assertThat(result.task(":help")?.outcome).isEqualTo(TaskOutcome.SUCCESS)
+        assertThat(result.task(":consumer:checkArchRulesMain")).isNull()
+        assertThat(result.task(":consumer:jar")).isNull()
+    }
+
     private fun fixture(
         selfReference: Boolean = true,
         replacementArtifact: Boolean = false,
@@ -178,7 +208,7 @@ internal class ArchrulesTaskDependenciesTest {
             </project>
         """.trimIndent())
 
-        return testProject(projectDir) {
+        val runner = testProject(projectDir) {
             settings { name("self-referencing-classpath") }
             subProject("rules") {
                 libraryWithRulesProject()
@@ -241,6 +271,16 @@ internal class ArchrulesTaskDependenciesTest {
                         }
                     """.trimIndent())
                 }
+                rawBuildScript("""
+                    tasks.withType<com.netflix.nebula.archrules.gradle.CheckRulesTask>().configureEach {
+                        val classpath = rulesClasspath
+                        doFirst {
+                            classpath.files.map { it.canonicalPath }.forEach {
+                                println("RULES_CLASSPATH_ENTRY=${'$'}it")
+                            }
+                        }
+                    }
+                """.trimIndent())
                 src {
                     main {
                         exampleLibraryClass()
@@ -251,6 +291,30 @@ internal class ArchrulesTaskDependenciesTest {
                     }
                 }
             }
+        }
+        projectDir.resolve("consumer/src/main/resources/self-artifact-marker.txt").apply {
+            parentFile.mkdirs()
+            writeText("self project artifact resource")
+        }
+        return runner
+    }
+
+    private fun classpathEntries(result: BuildResult): List<String> = result.output.lineSequence()
+        .filter { it.startsWith("RULES_CLASSPATH_ENTRY=") }
+        .map { it.substringAfter("=") }
+        .toList()
+
+    private fun assertArchiveResource(result: BuildResult, jarName: String = "consumer-1.0.jar") {
+        val archive = projectDir.resolve("consumer/build/libs/$jarName").canonicalFile
+        assertThat(classpathEntries(result)).contains(archive.path).doesNotContain(
+            projectDir.resolve("consumer/build/classes/java/main").canonicalPath,
+            projectDir.resolve("consumer/build/resources/main").canonicalPath
+        )
+        JarFile(archive).use { jar ->
+            val marker = jar.getJarEntry("self-artifact-marker.txt")
+            assertThat(marker).isNotNull()
+            val contents = jar.getInputStream(marker).bufferedReader().use { it.readText() }
+            assertThat(contents).isEqualTo("self project artifact resource")
         }
     }
 
